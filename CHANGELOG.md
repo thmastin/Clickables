@@ -1,5 +1,8 @@
 # Changelog
 
+## [1.2.7] - 2026-12-16
+- Fix items (e.g. buff food) hidden until /reload when their tooltip hadn't finished loading.
+
 ## [1.2.6] - 2026-11-24
 - Add a Weapon category for main-hand sharpening stones, weightstones, and oils, with hybrid talent role detection, manual role selection, weapon-type matching, and secure target-slot use.
 

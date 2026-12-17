@@ -127,6 +127,10 @@ return function(ns,test)
    end
   end
   client.pendingLongTimers=function()local n=0;for _,timer in ipairs(timers)do if timer.delay>1 then n=n+1 end end;return n end
+  client.runTimer=function(delay)
+   for i,timer in ipairs(timers)do if timer.delay==delay then table.remove(timers,i);timer.fn();client.flush();return true end end
+   return false
+  end
   client.load=function()
    client:fire("ADDON_LOADED","Clickables");client.flush()
   end
@@ -494,6 +498,41 @@ return function(ns,test)
   assert(found,"a later tooltip scan should parse the fresh Use text and report its source")
  end)
 
+ test("incomplete catfish tooltip is not cached and retry finds it without item-info event",function()
+  local partial={"Bristle Whisker Catfish","Item Level 25","Requires Level 15"}
+  local full={"Bristle Whisker Catfish","Item Level 25","Requires Level 15","Use: If you spend at least 10 sec eating, you will become well fed and gain 8 Fishing Skill for 15 min. Additionally, experience gained from kills is increased by 5%."}
+  local hog="Use: Eat to become Well Fed and gain 2 Strength for 15 min."
+  local c,env=mockClient(nil,{[0]={{itemID=4593,stackCount=1},{itemID=3771,stackCount=1}}},{[0]={[1]=partial,[2]={hog}}},{className="WARLOCK",localizedClass="Warlock",level=31})
+  c.names[4593]="Bristle Whisker Catfish";c.names[3771]="Wild Hog Shank";c:load()
+  assert(c.button:GetAttribute("item1")~="item:4593","incomplete food must not be classified from partial item info")
+  env.SlashCmdList.CLICKABLES("debug")
+  local incompleteLines=0
+  for _,line in ipairs(c.printed)do if line:find("4593",1,true) and line:find("tooltip incomplete, retrying",1,true)then incompleteLines=incompleteLines+1 end end
+  assert(incompleteLines==1,"incomplete item should produce one explicit debug line")
+  assert(c.pendingLongTimers()==1,"an incomplete item should have one deduplicated retry timer")
+  c.tooltipBySlot[0][1]=full
+  assert(c.runTimer(1.5),"retry timer should fire after 1.5 seconds")
+  assert(c.button:GetAttribute("item1")=="item:4593","retry scan should show catfish after the tooltip finishes loading without GET_ITEM_INFO_RECEIVED")
+ end)
+
+ test("incomplete tooltip retries stop after the maximum attempts",function()
+  local c,env=mockClient(nil,{[0]={{itemID=4593,stackCount=1}}},{[0]={[1]={"Bristle Whisker Catfish","Item Level 25","Requires Level 15"}}},{className="WARLOCK",localizedClass="Warlock",level=31})
+  c.names[4593]="Bristle Whisker Catfish";c:load();env.SlashCmdList.CLICKABLES("debug")
+  for attempt=1,3 do assert(c.runTimer(1.5),"retry timer "..attempt.." should be scheduled") end
+  assert(c.pendingLongTimers()==0,"retry must give up after three attempts")
+  assert(not c.runTimer(1.5),"a permanently incomplete tooltip must not loop")
+ end)
+
+ test("food debug only says selected when food is the button item",function()
+  local c,env=mockClient(nil,{[0]={{itemID=2888,stackCount=1},{itemID=954,stackCount=1}}},{[0]={[1]={"Use: Eat to become Well Fed and gain 1 Strength for 15 min."},[2]={"Use: Increases Strength by 5."}}})
+  c:load();env.SlashCmdList.CLICKABLES("debug")
+  local line
+  for _,entry in ipairs(c.printed)do if entry:find("Clickables food",1,true)and entry:find("2888",1,true)then line=entry end end
+  assert(c.button:GetAttribute("item1")=="item:954","scroll should remain ahead of food in category order")
+  assert(line and line:find("best food (button shows Scroll of Strength)",1,true),"food should identify the actual button item")
+  assert(not line:find(", selected",1,true),"food must not be labeled selected when it is not on the button")
+ end)
+
  test("both talent-change events rebuild and rerank hybrid scrolls",function()
   local c=mockClient(nil,{[0]={{itemID=954,stackCount=1},{itemID=955,stackCount=1}}},nil,{className="PALADIN",localizedClass="Paladin",talentPoints={0,5,0}});c:load()
   assert(c.button:GetAttribute("item1")=="item:954","melee spec should queue Strength")
@@ -596,7 +635,7 @@ return function(ns,test)
   assert(c.button:GetAttribute("item1")=="item:20748")
  end)
  test("repeated rebuilds keep one pending weapon expiry timer",function()
-  local c=mockClient(nil,{[0]={{itemID=20749,stackCount=1}}},nil,{mainHandID=90001,weaponSubclass=7,enchantActive=true,enchantMS=500000});c:load()
+  local c=mockClient(nil,{[0]={{itemID=20749,stackCount=1}}},nil,{mainHandID=90001,weaponSubclass=7,enchantActive=true,enchantMS=500000,classIDs={[20749]=4}});c:load()
   assert(c.pendingLongTimers()==1)
   for _=1,4 do c:fire("PLAYER_EQUIPMENT_CHANGED");c:flush();assert(c.pendingLongTimers()==1) end
  end)
