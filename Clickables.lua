@@ -4,8 +4,22 @@ local getInstant=(C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
 local getInfo=(C_Item and C_Item.GetItemInfo) or GetItemInfo
 local errorState=ns.NewErrorState()
 local questLogState=ns.NewQuestLogState()
+local scheduleRebuild
 local scanDebugLines,lastPrintedQueueSnapshot={},nil
 local foodDebugRecords={}
+local tooltipRetries={}
+local MAX_TOOLTIP_RETRIES=3
+local function retryTooltip(itemID)
+    local state=tooltipRetries[itemID]
+    if not state then state={attempts=0};tooltipRetries[itemID]=state end
+    if state.pending or state.attempts>=MAX_TOOLTIP_RETRIES then return end
+    state.attempts=state.attempts+1;state.pending=true
+    C_Timer.After(1.5,function()
+        if tooltipRetries[itemID]~=state then return end
+        state.pending=false
+        if scheduleRebuild then scheduleRebuild() end
+    end)
+end
 local forceDebugDump=false
 local function queueSnapshot(items)
     local parts={}
@@ -43,7 +57,7 @@ local function getText(itemID,bag,slot)
     if cached then
         local locked=false
         for i=1,scanTooltip:NumLines() do local line=_G["ClickablesScanTooltipTextLeft"..i];local s=line and line:GetText();if s and s:find(ITEM_LOCKED or "Locked",1,true) then locked=true end end
-        scanTooltip:Hide();return cached.open,cached.quest,locked,cached.use,cached.requiredLevel
+        scanTooltip:Hide();return cached.open,cached.quest,locked,cached.use,cached.requiredLevel,false
     end
     local open,quest,locked=false,false,false
     local requiredLevel
@@ -71,8 +85,15 @@ local function getText(itemID,bag,slot)
     local classID
     if getInstant then classID=select(6,getInstant(itemID)) end
     if type(classID)~="number" and getInfo then classID=select(12,getInfo(itemID)) end
-    if lineCount>0 and (use~=nil or classID~=0 or requiredLevel~=nil) then itemProperties[itemID]={open=open,quest=quest,use=use,requiredLevel=requiredLevel} end
-    return open,quest,locked,use,requiredLevel
+    local noUseConsumable=(classID==nil or classID==0) and use==nil
+    local incomplete=noUseConsumable and not (ns.OpenableItemIDs[itemID] or open or quest)
+    if noUseConsumable then
+        retryTooltip(itemID)
+    else
+        tooltipRetries[itemID]=nil
+    end
+    if not noUseConsumable and lineCount>0 and (use~=nil or classID~=0 or requiredLevel~=nil) then itemProperties[itemID]={open=open,quest=quest,use=use,requiredLevel=requiredLevel} end
+    return open,quest,locked,use,requiredLevel,incomplete
 end
 local function playerSpec()
     if not GetTalentTabInfo then return nil end
@@ -181,7 +202,10 @@ local function itemData(bag,slot)
     local questInfo=ns.GetContainerItemQuestInfo(bag,slot)
     if DB.ignored and DB.ignored[info.itemID] then return nil end
     local classID=itemClassID(info.itemID)
-    local open,quest,locked,use,requiredLevel=getText(info.itemID,bag,slot)
+    local open,quest,locked,use,requiredLevel,incomplete=getText(info.itemID,bag,slot)
+    if incomplete then
+        debugLine("Clickables item "..(ns.GetItemName(info.itemID) or tostring(info.itemID)).." ("..info.itemID.." at "..bagName(bag,slot).."): tooltip incomplete, retrying")
+    end
     local consumable=classID==nil or classID==CONSUMABLE_CLASS_ID
     local itemInfo=ns.GetItemInfo(info.itemID)
     local loot=info.hasLoot or info.isLootable or (itemInfo and (itemInfo.hasLoot or itemInfo.isLootable))
@@ -315,7 +339,6 @@ local function updateView()
     count:SetText(queue[1] and queue[1].count>1 and queue[1].count or "")
     ns.UpdateView(queue[1], #queue, DB, frame, icon, count, remain, InCombatLockdown(), questBadge)
 end
-local scheduleRebuild
 local imbueExpiryPending=false
 local function rebuild()
     if InCombatLockdown() then return end
@@ -338,11 +361,6 @@ local function rebuild()
     local foods={};for i=#fresh,1,-1 do if fresh[i].kind=="food" then foods[#foods+1]=table.remove(fresh,i) end end
     local best=ns.BestFood(foods)
     if best then fresh[#fresh+1]=best end
-    for _,record in ipairs(foodDebugRecords) do
-        if record.lineIndex and record.eligible then
-            scanDebugLines[record.lineIndex]=scanDebugLines[record.lineIndex]..(record.food==best and ", selected" or ", not best eligible food")
-        end
-    end
     local imbueCandidate
     local weaponID=GetInventoryItemID and GetInventoryItemID("player",16)
     local weaponSubclass=weaponID and getInstant and select(7,getInstant(weaponID))
@@ -401,6 +419,17 @@ local function rebuild()
         end
     end
     local unique=ns.DedupeQueue(fresh,bagTotals);ns.SortQueue(unique,DB.priority)
+    local shown=unique[1]
+    for _,record in ipairs(foodDebugRecords) do
+        if record.lineIndex and record.eligible then
+            local suffix=", not best eligible food"
+            if record.food==best then
+                if shown==best then suffix=", selected"
+                else suffix=", best food (button shows "..(ns.GetItemName(shown.itemID) or tostring(shown.itemID))..")" end
+            end
+            scanDebugLines[record.lineIndex]=scanDebugLines[record.lineIndex]..suffix
+        end
+    end
     queue=unique
     if errorState.debug then
         local snapshot=queueSnapshot(unique)
@@ -599,5 +628,7 @@ events:SetScript("OnEvent",safe("event handler",function(_,event,name)
     elseif event=="PLAYER_EQUIPMENT_CHANGED" then scheduleRebuild()
     elseif event=="UNIT_INVENTORY_CHANGED" and name=="player" then scheduleRebuild()
     elseif event=="PLAYER_TALENT_UPDATE" or event=="CHARACTER_POINTS_CHANGED" or event=="PLAYER_LEVEL_UP" then scheduleRebuild()
-    elseif event=="PLAYER_ENTERING_WORLD" then scheduleRebuild() end
+    elseif event=="PLAYER_ENTERING_WORLD" then
+        wipe(tooltipRetries);scheduleRebuild()
+    end
 end))
